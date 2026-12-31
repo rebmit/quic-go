@@ -339,11 +339,18 @@ func (c *rawConn) handleControlStream(str *quic.ReceiveStream) {
 	c.controlStrHandler(str, fp)
 }
 
+var sendDatagramBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 1500)
+		return &b
+	},
+}
+
 func (c *rawConn) sendDatagram(streamID quic.StreamID, b []byte) error {
-	// TODO: this creates a lot of garbage and an additional copy
-	data := make([]byte, 0, len(b)+8)
+	bp := sendDatagramBufPool.Get().(*[]byte)
+	data := (*bp)[:0]
 	quarterStreamID := uint64(streamID / 4)
-	data = quicvarint.Append(data, uint64(streamID/4))
+	data = quicvarint.Append(data, quarterStreamID)
 	data = append(data, b...)
 	if c.qlogger != nil {
 		c.qlogger.RecordEvent(qlog.DatagramCreated{
@@ -354,7 +361,12 @@ func (c *rawConn) sendDatagram(streamID quic.StreamID, b []byte) error {
 			},
 		})
 	}
-	return c.conn.SendDatagram(data)
+	err := c.conn.SendDatagram(data)
+	if cap(data) <= 4096 {
+		*bp = data[:0]
+		sendDatagramBufPool.Put(bp)
+	}
+	return err
 }
 
 func (c *rawConn) receiveDatagrams() error {

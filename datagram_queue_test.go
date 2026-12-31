@@ -226,7 +226,24 @@ func TestDatagramQueueClose(t *testing.T) {
 		default:
 			t.Fatal("should have received an error")
 		}
+		require.Nil(t, queue.Peek())
 	})
+}
+
+func TestDatagramFramePoolIsolation(t *testing.T) {
+	f1 := getDatagramFrame([]byte("first-payload"))
+	require.Equal(t, []byte("first-payload"), f1.Data)
+	require.True(t, f1.DataLenPresent)
+	putDatagramFrame(f1)
+
+	f2 := getDatagramFrame([]byte("second"))
+	require.Equal(t, []byte("second"), f2.Data)
+	require.True(t, f2.DataLenPresent)
+	putDatagramFrame(f2)
+
+	// Returning nil or the static sentinel must be a no-op.
+	putDatagramFrame(nil)
+	putDatagramFrame(emptyDatagramFrame)
 }
 
 func TestDatagramQueueAddAfterClose(t *testing.T) {

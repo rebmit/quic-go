@@ -2946,6 +2946,16 @@ func (c *Conn) appendOneShortHeaderPacket(buf *udp.PacketBuffer, maxSize protoco
 	}
 	size := buf.Len() - startLen
 	c.logShortHeaderPacket(p, ecn, size)
+	// The packet is already serialized and qlogged. Release pooled DATAGRAM
+	// frames back to the pool and substitute a static sentinel: sentPacketHandler
+	// only inspects frame count / ack-eliciting status for DATAGRAM frames
+	// (which have Handler == nil and are never retransmitted).
+	for i := range p.Frames {
+		if df, ok := p.Frames[i].Frame.(*wire.DatagramFrame); ok {
+			putDatagramFrame(df)
+			p.Frames[i].Frame = emptyDatagramFrame
+		}
+	}
 	c.registerPackedShortHeaderPacket(p, ecn, now)
 	return size, nil
 }
@@ -3282,20 +3292,24 @@ func (c *Conn) SendDatagram(p []byte) error {
 		return errors.New("datagram support disabled")
 	}
 
-	f := &wire.DatagramFrame{DataLenPresent: true}
 	// The payload size estimate is conservative.
 	// Under many circumstances we could send a few more bytes.
+	var probe wire.DatagramFrame
+	probe.DataLenPresent = true
 	maxDataLen := min(
-		f.MaxDataLen(params.MaxDatagramFrameSize, c.version),
+		probe.MaxDataLen(params.MaxDatagramFrameSize, c.version),
 		protocol.ByteCount(c.maxPayloadSizeEstimate.Load()),
 	)
 	// An empty DATAGRAM frame with a length field is 2 bytes.
 	if protocol.ByteCount(len(p)) > maxDataLen || params.MaxDatagramFrameSize == 1 {
 		return &DatagramTooLargeError{MaxDatagramPayloadSize: int64(maxDataLen)}
 	}
-	f.Data = make([]byte, len(p))
-	copy(f.Data, p)
-	return c.datagramQueue.Add(f)
+	f := getDatagramFrame(p)
+	if err := c.datagramQueue.Add(f); err != nil {
+		putDatagramFrame(f)
+		return err
+	}
+	return nil
 }
 
 // ReceiveDatagram gets a message received in a QUIC datagram, as specified in RFC 9221.
