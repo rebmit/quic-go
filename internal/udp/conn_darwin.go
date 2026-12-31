@@ -48,7 +48,9 @@ func marshalIPv4PktInfo(ip [4]byte, _ uint32) []byte {
 	return cm.Marshal()
 }
 
-func isGSOEnabled(syscall.RawConn) bool { return false }
+func isGSOEnabled(syscall.RawConn) bool                { return false }
+func enableGRO(syscall.RawConn) bool                   { return false }
+func parseUDPGROSize(unix.Cmsghdr, []byte) (int, bool) { return 0, false }
 
 func isECNEnabled() bool { return !isECNDisabledUsingEnv() }
 

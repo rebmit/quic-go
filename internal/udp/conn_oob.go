@@ -51,6 +51,14 @@ type oobConn struct {
 	messages []ipv4.Message
 	buffers  [batchSize]*PacketBuffer
 
+	// groEnabled and the fields below are only accessed by the single
+	// ReadPacket goroutine (same single-reader contract as readPos/messages).
+	groEnabled bool
+	groBufs    [batchSize][]byte
+	groData    []byte
+	groSize    int
+	groPacket  Packet
+
 	cap Capabilities
 }
 
@@ -121,11 +129,17 @@ func newConn(c OOBCapablePacketConn, supportsDF bool) (*oobConn, error) {
 		// preallocate the [][]byte
 		msgs[i].Buffers = make([][]byte, 1)
 	}
+	// Only enable UDP_GRO when using the real socket batchConn (not a custom mock).
+	groEnabled := false
+	if _, isCustomBatch := c.(batchConn); !isCustomBatch {
+		groEnabled = enableGRO(rawConn)
+	}
 	oobConn := &oobConn{
 		OOBCapablePacketConn: c,
 		batchConn:            bc,
 		messages:             msgs,
 		readPos:              batchSize,
+		groEnabled:           groEnabled,
 		cap: Capabilities{
 			DF:  supportsDF,
 			GSO: isGSOEnabled(rawConn),
@@ -134,6 +148,10 @@ func newConn(c OOBCapablePacketConn, supportsDF bool) (*oobConn, error) {
 	}
 	for i := range batchSize {
 		oobConn.messages[i].OOB = make([]byte, oobBufferSize)
+		if groEnabled {
+			oobConn.groBufs[i] = make([]byte, 65536)
+			oobConn.messages[i].Buffers[0] = oobConn.groBufs[i]
+		}
 	}
 	return oobConn, nil
 }
@@ -141,19 +159,40 @@ func newConn(c OOBCapablePacketConn, supportsDF bool) (*oobConn, error) {
 var invalidCmsgOnceV4, invalidCmsgOnceV6 sync.Once
 
 func (c *oobConn) ReadPacket() (Packet, error) {
+	if len(c.groData) > 0 {
+		step := min(c.groSize, len(c.groData))
+		// Clamp each delivered datagram to MaxPacketBufferSize (matching the
+		// non-GRO kernel truncation limit) while advancing by the full GRO
+		// segment stride so subsequent segments stay aligned.
+		segLen := min(step, protocol.MaxPacketBufferSize)
+		buf := GetPacketBuffer()
+		buf.Data = append(buf.Data, c.groData[:segLen]...)
+		c.groData = c.groData[step:]
+		p := c.groPacket
+		if len(c.groData) == 0 {
+			c.groPacket = Packet{}
+		}
+		p.Data = buf.Data
+		p.Buffer = buf
+		return p, nil
+	}
+
 	if len(c.messages) == int(c.readPos) { // all messages read. Read the next batch of messages.
 		c.messages = c.messages[:batchSize]
-		// replace buffers data buffers up to the packet that has been consumed during the last ReadBatch call
-		for i := uint8(0); i < c.readPos; i++ {
-			buffer := GetPacketBuffer()
-			buffer.Data = buffer.Data[:protocol.MaxPacketBufferSize]
-			c.buffers[i] = buffer
-			c.messages[i].Buffers[0] = c.buffers[i].Data
+		if !c.groEnabled {
+			// replace buffers data buffers up to the packet that has been consumed during the last ReadBatch call
+			for i := uint8(0); i < c.readPos; i++ {
+				buffer := GetPacketBuffer()
+				buffer.Data = buffer.Data[:protocol.MaxPacketBufferSize]
+				c.buffers[i] = buffer
+				c.messages[i].Buffers[0] = c.buffers[i].Data
+			}
 		}
 		c.readPos = 0
 
 		n, err := c.batchConn.ReadBatch(c.messages, 0)
 		if n == 0 || err != nil {
+			c.messages = c.messages[:0]
 			return Packet{}, err
 		}
 		c.messages = c.messages[:n]
@@ -170,6 +209,7 @@ func (c *oobConn) ReadPacket() (Packet, error) {
 		Data:       msg.Buffers[0][:msg.N],
 		Buffer:     buffer,
 	}
+	var groSize int
 	for len(data) > 0 {
 		hdr, body, remainder, err := unix.ParseOneSocketControlMessage(data)
 		if err != nil {
@@ -219,7 +259,28 @@ func (c *oobConn) ReadPacket() (Packet, error) {
 				}
 			}
 		}
+		if gs, ok := parseUDPGROSize(hdr, body); ok {
+			groSize = gs
+		}
 		data = remainder
+	}
+
+	if c.groEnabled {
+		raw := msg.Buffers[0][:msg.N]
+		segLen := len(raw)
+		if groSize > 0 && groSize < len(raw) {
+			segLen = groSize
+			c.groData = raw[groSize:]
+			c.groSize = groSize
+			c.groPacket = p
+		}
+		if segLen > protocol.MaxPacketBufferSize {
+			segLen = protocol.MaxPacketBufferSize
+		}
+		buf := GetPacketBuffer()
+		buf.Data = append(buf.Data, raw[:segLen]...)
+		p.Data = buf.Data
+		p.Buffer = buf
 	}
 	return p, nil
 }

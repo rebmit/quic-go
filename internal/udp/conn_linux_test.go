@@ -3,6 +3,7 @@
 package udp
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -92,6 +93,21 @@ func TestGSOError(t *testing.T) {
 	require.True(t, IsGSOError(errGSO))
 	require.False(t, IsGSOError(nil))
 	require.False(t, IsGSOError(errors.New("test")))
+}
+
+func TestParseUDPGROSize(t *testing.T) {
+	hdr := unix.Cmsghdr{Level: unix.IPPROTO_UDP, Type: unix.UDP_GRO}
+	var body [2]byte
+	binary.NativeEndian.PutUint16(body[:], 1380)
+	size, ok := parseUDPGROSize(hdr, body[:])
+	require.True(t, ok)
+	require.Equal(t, 1380, size)
+
+	// Short body or wrong cmsg type must not match.
+	_, ok = parseUDPGROSize(hdr, body[:1])
+	require.False(t, ok)
+	_, ok = parseUDPGROSize(unix.Cmsghdr{Level: unix.IPPROTO_IP, Type: unix.IP_TOS}, body[:])
+	require.False(t, ok)
 }
 
 func init() {
