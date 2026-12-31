@@ -37,6 +37,10 @@ const (
 	// Prague requires ECN: NewReno is used if the connection's net.PacketConn doesn't support ECN.
 	// Prague support is experimental, and might change or be removed in future versions.
 	CongestionControlPrague = congestion.AlgorithmPrague
+	// CongestionControlNone disables dynamic congestion control and pacing.
+	// Intended for L3 tunnels (e.g. RFC 9484 CONNECT-IP over QUIC DATAGRAM)
+	// where inner flows already perform end-to-end congestion control.
+	CongestionControlNone = congestion.AlgorithmNone
 )
 
 // SupportedVersions returns the support versions, sorted in descending order of preference.

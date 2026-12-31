@@ -13,6 +13,9 @@ const (
 	AlgorithmNewReno Algorithm = iota
 	// AlgorithmPrague is Prague (draft-briscoe-iccrg-prague-congestion-control).
 	AlgorithmPrague
+	// AlgorithmNone disables dynamic congestion control and pacing (for L3 tunnels
+	// such as RFC 9484 CONNECT-IP where inner flows provide end-to-end CC).
+	AlgorithmNone
 )
 
 // A SendAlgorithm performs congestion control

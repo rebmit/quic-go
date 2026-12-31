@@ -112,9 +112,10 @@ type sentPacketHandler struct {
 
 	bytesInFlight protocol.ByteCount
 
-	congestion congestion.SendAlgorithm
-	rttStats   *utils.RTTStats
-	connStats  *utils.ConnectionStats
+	congestion  congestion.SendAlgorithm
+	ccAlgorithm congestion.Algorithm
+	rttStats    *utils.RTTStats
+	connStats   *utils.ConnectionStats
 
 	// The number of times a PTO has been sent without receiving an ack.
 	ptoCount uint32
@@ -154,9 +155,17 @@ func NewSentPacketHandler(
 	qlogger qlogwriter.Recorder,
 	logger utils.Logger,
 ) SentPacketHandler {
-	// Prague requires ECN.
+	// Prague requires ECN; None disables ECN.
+	if cc == congestion.AlgorithmNone {
+		enableECN = false
+	}
 	prague := cc == congestion.AlgorithmPrague && enableECN
-	congestion := congestion.NewRenoSender(rttStats, initialMaxDatagramSize, prague, qlogger)
+	var cg congestion.SendAlgorithm
+	if cc == congestion.AlgorithmNone {
+		cg = congestion.NewNoneSender(initialMaxDatagramSize)
+	} else {
+		cg = congestion.NewRenoSender(rttStats, initialMaxDatagramSize, prague, qlogger)
+	}
 
 	h := &sentPacketHandler{
 		peerCompletedAddressValidation: pers == protocol.PerspectiveServer,
@@ -175,7 +184,8 @@ func NewSentPacketHandler(
 		lostPackets:        *newLostPacketTracker(),
 		rttStats:           rttStats,
 		connStats:          connStats,
-		congestion:         congestion,
+		congestion:         cg,
+		ccAlgorithm:        cc,
 		ignorePacketsBelow: ignorePacketsBelow,
 		prague:             prague,
 		perspective:        pers,
@@ -209,9 +219,13 @@ func (h *sentPacketHandler) qlogRecoveryParametersSet(initial bool) {
 	if initial {
 		ev.InitialCongestionWindow = h.congestion.GetCongestionWindow()
 		ev.InitialRTT = h.rttStats.SmoothedRTT()
-		ev.CongestionController = "newreno"
-		if h.prague && h.enableECN {
+		switch {
+		case h.ccAlgorithm == congestion.AlgorithmNone:
+			ev.CongestionController = "none"
+		case h.prague && h.enableECN:
 			ev.CongestionController = "prague"
+		default:
+			ev.CongestionController = "newreno"
 		}
 	}
 	h.qlogger.RecordEvent(ev)
@@ -1312,7 +1326,11 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 	for pn := range h.hist.PathProbes() {
 		h.hist.RemovePathProbe(pn)
 	}
-	h.congestion = congestion.NewRenoSender(h.rttStats, initialMaxDatagramSize, h.prague && enableECN, h.qlogger)
+	if h.ccAlgorithm == congestion.AlgorithmNone {
+		h.congestion = congestion.NewNoneSender(initialMaxDatagramSize)
+	} else {
+		h.congestion = congestion.NewRenoSender(h.rttStats, initialMaxDatagramSize, h.prague && enableECN, h.qlogger)
+	}
 	h.connStats.CongestionWindow.Store(uint64(h.congestion.GetCongestionWindow()))
 	if h.ecnTracker != nil {
 		h.enableECN = enableECN

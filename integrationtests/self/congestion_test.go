@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -73,6 +74,82 @@ func TestCongestionControlPrague(t *testing.T) {
 	// ECN validation fails, and Prague responds to loss like Reno
 	require.Greater(t, throughputBleached, 0.9*bandwidth)
 	require.Less(t, throughputBleached, 1.1*bandwidth)
+}
+
+type periodicDropRouter struct {
+	simnet.PerfectRouter
+	dropEvery uint64
+	count     atomic.Uint64
+}
+
+func (r *periodicDropRouter) SendPacket(p simnet.Packet) error {
+	if r.dropEvery > 0 && r.count.Add(1)%r.dropEvery == 0 {
+		return nil
+	}
+	return r.PerfectRouter.SendPacket(p)
+}
+
+func TestCongestionControlNone(t *testing.T) {
+	const (
+		bandwidth = 80_000_000 // 80 Mbit/s
+		rtt       = 40 * time.Millisecond
+		size      = 10 << 20
+	)
+	var throughput float64
+	var stats quic.ConnectionStats
+	synctest.Test(t, func(t *testing.T) {
+		n := &simnet.Simnet{Router: &periodicDropRouter{dropEvery: 100}} // 1% loss
+		defer n.Close()
+		clientConn := n.NewEndpoint(
+			&net.UDPAddr{IP: net.ParseIP("1.0.0.1"), Port: 9001},
+			simnet.NodeBiDiLinkSettings{
+				Latency: rtt / 2,
+				Uplink:  simnet.LinkSettings{Bandwidth: bandwidth},
+			},
+		)
+		defer clientConn.Close()
+		serverConn := n.NewEndpoint(
+			&net.UDPAddr{IP: net.ParseIP("1.0.0.2"), Port: 9002},
+			simnet.NodeBiDiLinkSettings{Latency: rtt / 2},
+		)
+		defer serverConn.Close()
+
+		ln, err := quic.Listen(serverConn, getTLSConfig(), getQuicConfig(nil))
+		require.NoError(t, err)
+		defer ln.Close()
+
+		conn, err := quic.Dial(context.Background(), clientConn, ln.Addr(), getTLSClientConfig(), getQuicConfig(&quic.Config{CongestionControl: quic.CongestionControlNone}))
+		require.NoError(t, err)
+		defer conn.CloseWithError(0, "")
+		sconn, err := ln.Accept(context.Background())
+		require.NoError(t, err)
+
+		start := time.Now()
+		errChan := make(chan error, 1)
+		go func() {
+			str, err := conn.OpenUniStream()
+			if err != nil {
+				errChan <- err
+				return
+			}
+			if _, err := str.Write(make([]byte, size)); err != nil {
+				errChan <- err
+				return
+			}
+			errChan <- str.Close()
+		}()
+		str, err := sconn.AcceptUniStream(context.Background())
+		require.NoError(t, err)
+		received, err := io.Copy(io.Discard, str)
+		require.NoError(t, err)
+		require.Equal(t, int64(size), received)
+		require.NoError(t, <-errChan)
+
+		throughput = float64(size*8) / time.Since(start).Seconds()
+		stats = conn.ConnectionStats()
+	})
+	t.Logf("1%% loss @ 80 Mbit/s 40ms RTT -> None: %.2f Mbit/s (%d lost)", throughput/1e6, stats.PacketsLost)
+	require.Greater(t, throughput, 0.60*bandwidth)
 }
 
 // measureBulkTransfer sends 10 MB over a link with the given uplink settings,
