@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	maxDatagramSendQueueLen = 32
-	maxDatagramRcvQueueLen  = 128
+	maxDatagramSendQueueLen = 512
+	maxDatagramRcvQueueLen  = 1024
 )
 
 type datagramQueue struct {
@@ -46,7 +46,7 @@ func newDatagramQueue(hasData func(), logger utils.Logger, qlogger qlogwriter.Re
 }
 
 // Add queues a new DATAGRAM frame for sending.
-// Up to 32 DATAGRAM frames will be queued.
+// Up to maxDatagramSendQueueLen DATAGRAM frames will be queued.
 // Once that limit is reached, Add blocks until the queue size has reduced.
 func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
 	h.sendMx.Lock()

@@ -2763,10 +2763,12 @@ func (c *Conn) sendPacketsWithoutGSO(now monotime.Time) error {
 func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 	buf := udp.GetLargePacketBuffer()
 	maxSize := c.maxPacketSize()
+	var gsoSize protocol.ByteCount
 
 	ecn := c.sentPacketHandler.ECNMode(true)
 	for {
 		var dontSendMore bool
+		prevLen := buf.Len()
 		size, err := c.appendOneShortHeaderPacket(buf, maxSize, ecn, now)
 		if err != nil {
 			if err != errNothingToPack {
@@ -2779,7 +2781,39 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 			dontSendMore = true
 		}
 
+		// Track per-batch GSO segment size so equal-size QUIC DATAGRAM packets
+		// (>= maxSize/2) coalesce into a single UDP_SEGMENT sendmsg syscall.
 		if !dontSendMore {
+			if prevLen == 0 {
+				gsoSize = size
+			} else if size > gsoSize {
+				// Current packet is larger than this batch's GSO segment size:
+				// move it to a new buffer and flush the previous batch first.
+				nextBuf := udp.GetLargePacketBuffer()
+				nextBuf.Data = append(nextBuf.Data, buf.Data[prevLen:]...)
+				buf.Data = buf.Data[:prevLen]
+				sendSize := maxSize
+				if gsoSize > 0 && buf.Len() > gsoSize {
+					sendSize = gsoSize
+				}
+				c.sendQueue.Send(buf, uint16(sendSize), ecn)
+				buf = nextBuf
+				gsoSize = size
+				if c.sendQueue.WouldBlock() {
+					// We used the last free slot in sendQueue; wait for a slot
+					// before flushing nextBuf so Send cannot panic.
+					select {
+					case <-c.sendQueue.Available():
+					case <-c.ctx.Done():
+						buf.Release()
+						return nil
+					}
+					c.sendQueue.Send(buf, uint16(maxSize), ecn)
+					c.pacingDeadline = deadlineSendImmediately
+					return nil
+				}
+			}
+
 			sendMode := c.sentPacketHandler.SendMode(now)
 			if sendMode == ackhandler.SendPacingLimited {
 				c.resetPacingDeadline()
@@ -2794,14 +2828,18 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 
 		// Append another packet if
 		// 1. The congestion controller and pacer allow sending more
-		// 2. The last packet appended was a full-size packet
+		// 2. The last packet matched the batch GSO segment size (and is large enough to batch)
 		// 3. The next packet will have the same ECN marking
-		// 4. We still have enough space for another full-size packet in the buffer
-		if !dontSendMore && size == maxSize && nextECN == ecn && buf.Len()+maxSize <= buf.Cap() {
+		// 4. We still have enough space for another max-size packet in the buffer
+		if !dontSendMore && size == gsoSize && gsoSize >= maxSize/2 && nextECN == ecn && buf.Len()+maxSize <= buf.Cap() {
 			continue
 		}
 
-		c.sendQueue.Send(buf, uint16(maxSize), ecn)
+		sendSize := maxSize
+		if gsoSize > 0 && buf.Len() > gsoSize {
+			sendSize = gsoSize
+		}
+		c.sendQueue.Send(buf, uint16(sendSize), ecn)
 
 		if dontSendMore {
 			return nil
@@ -2819,6 +2857,7 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 		}
 
 		ecn = nextECN
+		gsoSize = 0
 		buf = udp.GetLargePacketBuffer()
 	}
 }

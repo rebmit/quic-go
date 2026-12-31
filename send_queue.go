@@ -58,6 +58,7 @@ func (h *sendQueue) Send(p *udp.PacketBuffer, gsoSize uint16, ecn protocol.ECN) 
 			}
 		}
 	case <-h.runStopped:
+		p.Release()
 	default:
 		panic("sendQueue.Send would have blocked")
 	}
@@ -76,7 +77,13 @@ func (h *sendQueue) Available() <-chan struct{} {
 }
 
 func (h *sendQueue) Run() error {
-	defer close(h.runStopped)
+	defer func() {
+		close(h.runStopped)
+		select {
+		case h.available <- struct{}{}:
+		default:
+		}
+	}()
 	var shouldClose bool
 	for {
 		if shouldClose && len(h.queue) == 0 {
